@@ -696,7 +696,7 @@ class TestPlaywrightStealthDependency:
     dependencies again, this import-time check fails loudly instead of
     silently disabling stealth in production."""
 
-    def test_stealth_async_is_available(self):
-        from mercadolibre_scraper import stealth_async
+    def test_stealth_is_available(self):
+        from mercadolibre_scraper import _stealth
 
-        assert stealth_async is not None
+        assert _stealth is not None
