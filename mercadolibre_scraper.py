@@ -10,9 +10,11 @@ from selectolax.parser import HTMLParser, Node
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 try:
-    from playwright_stealth import stealth_async
+    from playwright_stealth import Stealth
+
+    _stealth = Stealth()
 except ImportError:
-    stealth_async = None
+    _stealth = None
 
 from debug_utils import (
     FileCache,
@@ -27,6 +29,14 @@ from debug_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+if _stealth is not None:
+    logger.info("[MercadoLibre] playwright-stealth is ACTIVE for the Playwright fallback.")
+else:  # pragma: no cover — playwright-stealth is a pinned dependency; see pyproject.toml
+    logger.warning(
+        "[MercadoLibre] playwright-stealth is NOT installed — falling back to "
+        "the minimal inline stealth script. CAPTCHA/bot-detection risk is higher."
+    )
 
 
 class MercadoLibreScraper:
@@ -166,8 +176,8 @@ class MercadoLibreScraper:
 
                 pw_page = await context.new_page()
 
-                if stealth_async:
-                    await stealth_async(pw_page)
+                if _stealth:
+                    await _stealth.apply_stealth_async(pw_page)
                 else:
                     await pw_page.add_init_script("""
                         Object.defineProperty(navigator, 'webdriver', {
