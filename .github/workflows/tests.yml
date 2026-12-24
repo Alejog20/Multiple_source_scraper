@@ -29,6 +29,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Install Chromium for the browser tests
+        run: uv run playwright install --with-deps chromium
+
       - name: Run pytest with coverage
         run: >
           uv run pytest
@@ -69,3 +72,19 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  docker:
+    name: Build the production image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build image and start the browser inside it
+        run: |
+          docker build -t scraper-bot .
+          docker run --rm scraper-bot /app/.venv/bin/python -c "
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print('Chromium', p.chromium.launch().version)
+          "
