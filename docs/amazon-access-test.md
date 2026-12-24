@@ -72,11 +72,10 @@ both locations, before drawing conclusions — a single run can be noise
   1. Reduce scrape frequency / page counts for Amazon jobs.
   2. Lean on MercadoLibre more (if the use case allows) — it isn't
      subject to the same datacenter-IP suspicion in testing so far.
-  3. Route Amazon requests through a residential proxy. The scraper
-     already has a `HTTPS_PROXY_AMAZON` environment variable reserved
-     for this (unused for now — wire it into `AmazonScraper`'s httpx
-     client only once a specific proxy provider is chosen and the cost
-     is justified by the data from this probe).
+  3. Route Amazon requests through a residential proxy: set
+     `HTTPS_PROXY_AMAZON` in `.env` (see `.env.example`) and recreate the
+     container with `docker compose up -d`. The probe and `/diag` then use
+     the proxy too, so rerun them to compare.
 
 ## What `curl_cffi_chrome` is doing in the probe but not in the scraper
 

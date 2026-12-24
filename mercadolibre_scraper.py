@@ -27,6 +27,7 @@ from debug_utils import (
     save_debug_html,
     console,
 )
+from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,11 @@ class MercadoLibreScraper:
         offset = (page_num - 1) * 50
         params = {"q": query, "offset": offset, "limit": 50}
         try:
-            async with CurlSession(impersonate="chrome131", verify=False) as session:
+            proxy_url = get_proxy_url("mercadolibre")
+            # Always verify TLS through a proxy: a third party carries the traffic.
+            async with CurlSession(
+                impersonate="chrome131", verify=bool(proxy_url), proxy=proxy_url
+            ) as session:
                 response = await session.get(self.api_url, params=params, timeout=30)
             logger.info(f"HTTP Request: GET {self.api_url} \"{response.status_code}\"")
             if response.status_code == 200:
@@ -129,7 +134,11 @@ class MercadoLibreScraper:
 
         headers = get_realistic_headers(is_mobile=False)
         try:
-            async with CurlSession(impersonate="chrome131", verify=False) as session:
+            proxy_url = get_proxy_url("mercadolibre")
+            # Always verify TLS through a proxy: a third party carries the traffic.
+            async with CurlSession(
+                impersonate="chrome131", verify=bool(proxy_url), proxy=proxy_url
+            ) as session:
                 response = await session.get(url, headers=headers, timeout=30, allow_redirects=True)
             logger.info(f"HTTP Request: GET {url} \"{response.status_code}\"")
             if response.status_code == 200:
@@ -149,9 +158,12 @@ class MercadoLibreScraper:
         logger.info(f"[MercadoLibre] Playwright navigating to: {url}")
 
         async def playwright_request() -> str:
+            # New exit IP per attempt, same IP for everything the page loads.
+            proxy = to_playwright_proxy(get_proxy_url("mercadolibre"))
             async with async_playwright() as p:
                 browser = await p.chromium.launch(
                     headless=True,
+                    proxy=proxy,
                     args=[
                         '--no-sandbox',
                         '--disable-setuid-sandbox',
@@ -173,6 +185,9 @@ class MercadoLibreScraper:
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
                     }
                 )
+
+                if proxy:
+                    await block_heavy_resources(context)
 
                 pw_page = await context.new_page()
 

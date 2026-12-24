@@ -42,6 +42,7 @@ from rich.table import Table
 
 from amazon_scraper import AmazonScraper, detect_amazon_block
 from debug_utils import get_random_user_agent, get_realistic_headers
+from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
 
 try:
     from playwright_stealth import stealth_async
@@ -88,23 +89,27 @@ def _amazon_url(query: str, page: int, is_mobile: bool = False) -> str:
 async def _fetch_httpx(query: str, page: int, is_mobile: bool):
     url = _amazon_url(query, page, is_mobile)
     headers = get_realistic_headers(is_mobile)
-    async with httpx.AsyncClient(http2=True, timeout=30.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(
+        http2=True, timeout=30.0, follow_redirects=True, proxy=get_proxy_url("amazon")
+    ) as client:
         response = await client.get(url, headers=headers)
         return response.status_code, str(response.url), response.text
 
 
 async def _fetch_curl_cffi_chrome(query: str, page: int):
     url = _amazon_url(query, page)
-    async with CurlSession() as session:
+    async with CurlSession(proxy=get_proxy_url("amazon")) as session:
         response = await session.get(url, impersonate="chrome", timeout=30)
         return response.status_code, str(response.url), response.text
 
 
 async def _fetch_playwright(query: str, page: int, use_stealth: bool):
     url = _amazon_url(query, page)
+    proxy = to_playwright_proxy(get_proxy_url("amazon"))
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
+            proxy=proxy,
             args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
         )
         try:
@@ -112,6 +117,8 @@ async def _fetch_playwright(query: str, page: int, use_stealth: bool):
                 user_agent=get_random_user_agent(is_mobile=False),
                 viewport={"width": 1366, "height": 768},
             )
+            if proxy:
+                await block_heavy_resources(context)
             pw_page = await context.new_page()
             if use_stealth and stealth_async is not None:
                 await stealth_async(pw_page)
@@ -170,8 +177,9 @@ async def run_attempt(strategy: str, query: str, page: int, parser: AmazonScrape
 
 
 async def get_public_ip() -> str:
+    """IP that Amazon sees: the proxy's exit IP when one is configured."""
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, proxy=get_proxy_url("amazon")) as client:
             response = await client.get("https://checkip.amazonaws.com")
             return response.text.strip()
     except Exception:
