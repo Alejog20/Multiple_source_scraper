@@ -6,7 +6,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import urljoin
 
 import httpx
-from selectolax.parser import HTMLParser, Node
+from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 try:

@@ -6,7 +6,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import json # Added: Required for JSON parsing
 
 from curl_cffi.requests import AsyncSession as CurlSession
-from selectolax.parser import HTMLParser, Node
+from selectolax.lexbor import LexborHTMLParser as HTMLParser, LexborNode as Node
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
 try:
