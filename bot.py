@@ -62,6 +62,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -75,7 +76,7 @@ from telegram.ext import (
     filters,
 )
 
-from core_engine import execute_scrape
+from core_engine import check_store, execute_scrape
 from proxy_config import describe_proxies, get_proxy_url
 from database import ScrapedProduct, ScrapeHistory, TrackedJob, init_db, session_scope
 
@@ -192,6 +193,8 @@ BOT_TIMEZONE: str = os.getenv("BOT_TIMEZONE", "America/Bogota")
 
 GIT_SHA: str = os.getenv("GIT_SHA", "unknown")
 HEARTBEAT_URL: str | None = os.getenv("HEARTBEAT_URL") or None
+STORE_CHECK_TIME: str = os.getenv("STORE_CHECK_TIME", "07:00").strip()
+"""Daily HH:MM (in BOT_TIMEZONE) for the store check. "off" disables it."""
 _START_TIME: datetime = datetime.now(tz=timezone.utc)
 
 HEALTH_FILE: str = os.getenv("HEALTH_FILE", "/tmp/bot_healthy")
@@ -279,7 +282,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/export – Download history for a job as an Excel file\n"
         "/runnow – Run one of your jobs immediately\n"
         "/health – Admin: operational status snapshot\n"
-        "/diag   – Admin: probe Amazon access from this host\n"
+        "/diag   – Admin: check both stores from this server\n"
         "/help   – Show this message"
     )
 
@@ -1034,6 +1037,18 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     enough to triage — exception type, originating job (if any), and the
     error text — never the traceback itself, which could leak internals.
     """
+    # Telegram's long-poll connection drops now and then, and the library
+    # reconnects by itself. Not worth an alert or a 300-line traceback.
+    # (BadRequest inherits from NetworkError but is a real bug.)
+    if (
+        update is None
+        and context.job is None
+        and isinstance(context.error, NetworkError)
+        and not isinstance(context.error, BadRequest)
+    ):
+        _logger.warning("Telegram connection dropped, reconnecting: %s", context.error)
+        return
+
     _logger.error("Exception while handling an update: %s", update, exc_info=context.error)
 
     if ADMIN_USER_ID is None:
@@ -1137,6 +1152,28 @@ async def _heartbeat_task(context: ContextTypes.DEFAULT_TYPE) -> None:
         _logger.warning("Heartbeat GET to HEARTBEAT_URL failed: %s", exc)
 
 
+async def _store_check_task(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Daily canary: one real search per store, alerting the admin when a
+    store stops working and once more when it recovers. Unit tests cannot
+    catch this kind of failure, because the code has not changed."""
+    failing: set[str] = context.bot_data.setdefault("failing_stores", set())
+    for platform in ("amazon", "mercadolibre"):
+        healthy, detail = await check_store(platform)
+        _logger.info("store_check: %s healthy=%s (%s)", platform, healthy, detail)
+        if healthy and platform not in failing:
+            continue
+        if healthy:
+            failing.discard(platform)
+            text = f"✅ {platform} is working again: {detail}"
+        else:
+            failing.add(platform)
+            text = f"🚨 {platform} check failed: {detail}"
+        try:
+            await context.bot.send_message(chat_id=ADMIN_USER_ID, text=text[:1000])
+        except Exception as exc:
+            _logger.warning("store_check: could not alert admin: %s", exc)
+
+
 async def _touch_health_file(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Updates HEALTH_FILE's mtime so Docker's HEALTHCHECK can detect a
     frozen event loop. Registered unconditionally (unlike the HEARTBEAT_URL
@@ -1169,9 +1206,21 @@ async def _run_diag_and_report(context: ContextTypes.DEFAULT_TYPE, chat_id: int)
 
     try:
         public_ip = await get_public_ip()
+        # The same search a tracked job runs, with its retries and fallbacks.
+        stores = []
+        for platform in ("amazon", "mercadolibre"):
+            healthy, detail = await check_store(platform)
+            stores.append(f"{'✅' if healthy else '❌'} {platform}: {detail}")
         parser_helper = AmazonScraper()
         route = "proxy" if get_proxy_url("amazon") else "direct"
-        lines = [f"Outbound IP: {public_ip} ({route})"]
+        lines = [
+            f"Outbound IP: {public_ip} ({route})",
+            "",
+            "Full search:",
+            *stores,
+            "",
+            "Amazon, one try per method:",
+        ]
 
         async with _browser_semaphore:
             for strategy in ALL_STRATEGIES:
@@ -1180,10 +1229,12 @@ async def _run_diag_and_report(context: ContextTypes.DEFAULT_TYPE, chat_id: int)
                     lines.append(f"❌ {strategy}: {attempt.error}")
                 elif attempt.block_reason:
                     lines.append(f"⚠️ {strategy}: {attempt.block_reason}")
+                elif not attempt.products_found:
+                    lines.append(f"⚠️ {strategy}: page loaded, but no products")
                 else:
                     lines.append(f"✅ {strategy}: {attempt.products_found} product(s)")
 
-        await context.bot.send_message(chat_id=chat_id, text="\n".join(lines))
+        await context.bot.send_message(chat_id=chat_id, text="\n".join(lines)[:4000])
     except Exception as exc:
         _logger.error("cmd_diag: probe run failed: %s", exc)
         try:
@@ -1247,6 +1298,15 @@ async def post_init(application: Application) -> None:
         )
         _logger.info("[green]Heartbeat enabled[/green] — pinging HEARTBEAT_URL every 10 min")
 
+    if ADMIN_USER_ID is not None and STORE_CHECK_TIME.lower() != "off":
+        hour, minute = STORE_CHECK_TIME.split(":")
+        application.job_queue.run_daily(
+            _store_check_task,
+            time=time(int(hour), int(minute), tzinfo=ZoneInfo(BOT_TIMEZONE)),
+            name="store_check",
+        )
+        _logger.info("Daily store check scheduled at %s (%s)", STORE_CHECK_TIME, BOT_TIMEZONE)
+
     await application.bot.set_my_commands(
         [
             BotCommand("start", "Initialize the web scraping engine"),
@@ -1256,7 +1316,7 @@ async def post_init(application: Application) -> None:
             BotCommand("export", "Download scrape history as Excel"),
             BotCommand("runnow", "Run one of your jobs immediately"),
             BotCommand("health", "Admin: operational status snapshot"),
-            BotCommand("diag", "Admin: probe Amazon access from this host"),
+            BotCommand("diag", "Admin: check both stores from this server"),
             BotCommand("help", "Access documentation and syntax guide"),
         ]
     )

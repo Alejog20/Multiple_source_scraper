@@ -300,31 +300,6 @@ class TestMercadoLibreScraper(unittest.TestCase):
             self.assertEqual(product["title"], "Test Product Title",
                            "Title should be extracted from img title attribute")
 
-    def test_api_data_parsing(self) -> None:
-        """Test API data parsing functionality."""
-        sample_api_data = {
-            "results": [
-                {
-                    "id": "MLA123456789",
-                    "title": "Test Product from API",
-                    "permalink": "https://mercadolibre.com.co/test-product",
-                    "price": 50000,
-                    "currency_id": "COP"
-                }
-            ]
-        }
-
-        products = self.scraper._parse_api_data(sample_api_data)
-
-        self.assertEqual(len(products), 1, "Should parse one product from API data")
-
-        product = products[0]
-        self.assertEqual(product["id"], "MLA123456789")
-        self.assertEqual(product["title"], "Test Product from API")
-        self.assertEqual(product["price"], 50000)
-        self.assertEqual(product["currency"], "COP")
-        self.assertEqual(product["source"], "MercadoLibre")
-
     def test_data_validation(self) -> None:
         """Test that product data validation works correctly."""
         html_content = self.load_test_html("mercadolibre_test_page.html")

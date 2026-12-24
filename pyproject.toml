@@ -52,6 +52,7 @@ source = [
     "amazon_scraper",
     "mercadolibre_scraper",
     "proxy_config",
+    "scrape_common",
 ]
 
 [tool.coverage.report]

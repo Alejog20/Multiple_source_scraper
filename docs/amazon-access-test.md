@@ -77,21 +77,9 @@ both locations, before drawing conclusions — a single run can be noise
      container with `docker compose up -d`. The probe and `/diag` then use
      the proxy too, so rerun them to compare.
 
-## What `curl_cffi_chrome` is doing in the probe but not in the scraper
+## `/diag` and the daily store check
 
-MercadoLibreScraper already uses `curl_cffi` with Chrome TLS/JA3
-impersonation as one of its funnel strategies — `AmazonScraper` doesn't.
-The probe includes a `curl_cffi_chrome` strategy specifically to collect
-evidence on whether it would help Amazon too. If the data shows it
-clearing 70%+ where plain httpx doesn't, that's a strong case for adding
-it to `AmazonScraper`'s funnel (between the mobile httpx attempt and the
-Playwright fallback) — but that's a separate, evidence-driven change,
-not something this probe does on its own.
-
-## `/diag` — the same check from inside Telegram
-
-Admins can run `/diag` from the bot itself for a quick, in-chat version
-of this probe (one query, one round, all strategies). It's meant for a
-fast sanity check between full probe runs, not a replacement for them —
-it doesn't write a JSON file or compute success rates across multiple
-attempts.
+`/diag` runs one full search per store, exactly as a tracked job would, and
+then tries each Amazon method once. The bot also runs the full searches daily
+at `STORE_CHECK_TIME` and alerts the admin when a store stops returning
+products, and again when it recovers.

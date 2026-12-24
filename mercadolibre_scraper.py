@@ -3,6 +3,8 @@ import logging
 import random
 import re
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import quote
+import hashlib
 import json # Added: Required for JSON parsing
 
 from curl_cffi.requests import AsyncSession as CurlSession
@@ -18,16 +20,15 @@ except ImportError:
 
 from debug_utils import (
     FileCache,
-    get_random_user_agent,
     get_realistic_headers,
     retry_with_backoff,
     validate_product_data,
-    is_retryable_error,
     log_html_snippet,
     save_debug_html,
     console,
 )
 from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
+from scrape_common import FailureLog, ScrapeFailed, browser_context_options, describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +41,36 @@ else:  # pragma: no cover — playwright-stealth is a pinned dependency; see pyp
     )
 
 
+_RESULT_MARKERS = ("ui-search-layout__item", "poly-card")
+
+
+def detect_mercadolibre_block(html: str, status: int, final_url: str) -> Optional[str]:
+    """Return why a response is not a real results page, or None if it looks fine.
+
+    MercadoLibre often answers a blocked request with status 200, so the body
+    has to be checked.
+    """
+    if "account-verification" in final_url:
+        return "account_verification"
+    if status != 200:
+        return f"http_{status}"
+    if any(marker in html for marker in _RESULT_MARKERS):
+        return None
+    if "suspicious-traffic" in html:
+        return "suspicious_traffic_page"
+    if "account-verification" in html:
+        return "account_verification"
+    if any(m in html for m in ("verifyChallenge", "trackPowResult", "snoopy-script")):
+        return "js_challenge"
+    return None
+
+
 class MercadoLibreScraper:
     def __init__(self, country_code: str = "co") -> None:
         self.base_url = f"https://www.mercadolibre.com.{country_code}"
-        self.api_url = f"https://api.mercadolibre.com/sites/MCO/search"
         self.cache = FileCache()
+        self.failures = FailureLog()
+        self.no_results = False
 
     async def search_products(self, query: str, max_pages: int) -> List[Dict[str, Any]]:
         logger.info(f"--- Starting MercadoLibre Search for '{query}' ---")
@@ -58,6 +84,8 @@ class MercadoLibreScraper:
             all_products.extend(products)
             if not products:
                 if page_num == 1:
+                    if self.failures.reasons and not self.no_results:
+                        raise ScrapeFailed(self.failures.summary())
                     logger.warning("[MercadoLibre] Page 1: No products found. Stopping search.")
                 else:
                     logger.info(f"[MercadoLibre] Page {page_num}: No more products. Search complete.")
@@ -74,82 +102,64 @@ class MercadoLibreScraper:
     ) -> Optional[List[Dict[str, Any]]]:
         logger.info(f"[MercadoLibre] Page {page_num}: Executing Strategy Funnel...")
 
-        logger.info(f"[MercadoLibre] Page {page_num}: -> [ATTEMPT] Strategy 1: curl_cffi API Request...")
-        api_data = await self._fetch_with_api(query, page_num)
-        if api_data:
-            products = self._parse_api_data(api_data)
-            if products:
-                logger.info(f"[MercadoLibre] Page {page_num}:    -> [SUCCESS] Strategy 1 SUCCEEDED. Found {len(products)} products.")
-                return products
-            logger.warning(f"[MercadoLibre] Page {page_num}:    -> [RESULT] API returned no products.")
-
-        logger.warning(f"[MercadoLibre] Page {page_num}: -> [ATTEMPT] Strategy 2: curl_cffi HTML...")
-        curl_html = await self._fetch_with_curl(query, page_num)
-        if curl_html:
-            products, is_valid = self._parse_html(curl_html)
+        # The public search API (api.mercadolibre.com/sites/MCO/search) is not
+        # tried: MercadoLibre closed it, and it now always answers 403.
+        strategies = [
+            ("curl_cffi", self._fetch_with_curl),
+            ("browser", self._fetch_with_playwright),
+        ]
+        for name, fetch in strategies:
+            logger.info(f"[MercadoLibre] Page {page_num}: -> [ATTEMPT] {name}")
+            html = await fetch(query, page_num)
+            if not html:
+                if html == "":
+                    self.failures.add(name, "empty response")
+                continue
+            products, is_valid = self._parse_html(html)
             if is_valid and products:
-                logger.info(f"[MercadoLibre] Page {page_num}:    -> [SUCCESS] Strategy 2 SUCCEEDED. Found {len(products)} products.")
+                logger.info(f"[MercadoLibre] Page {page_num}:    -> [SUCCESS] {name} found {len(products)} products.")
+                # Only pages with products are cached, and a page that came
+                # from the cache is not rewritten: that would renew its age.
+                url = self._get_url(query, page_num)
+                if self.cache.get(url) is None:
+                    self.cache.set(url, html)
                 return products
-            logger.warning(f"[MercadoLibre] Page {page_num}:    -> [RESULT] Strategy 2 FAILED. Page invalid or no products.")
-
-        logger.warning(f"[MercadoLibre] Page {page_num}: -> [ATTEMPT] Strategy 3: Playwright Full Browser...")
-        playwright_html = await self._fetch_with_playwright(query, page_num)
-        if playwright_html:
-            products, is_valid = self._parse_html(playwright_html)
-            if is_valid and products:
-                logger.info(f"[MercadoLibre] Page {page_num}:    -> [SUCCESS] Strategy 3 SUCCEEDED. Found {len(products)} products.")
-                return products
-            logger.warning(f"[MercadoLibre] Page {page_num}:    -> [RESULT] Strategy 3 FAILED. Page invalid or no products.")
+            if self.no_results:
+                return []
+            self.failures.add(name, "page loaded but no products were recognised")
+            logger.warning(f"[MercadoLibre] Page {page_num}:    -> [RESULT] {name} FAILED. No products recognised.")
 
         logger.error(f"[MercadoLibre] Page {page_num}: All strategies FAILED.")
         return []
 
-    async def _fetch_with_api(  # pragma: no cover — live network I/O, see tests/test_mercadolibre_scraper.py
-        self, query: str, page_num: int
-    ) -> Optional[Dict[str, Any]]:
-        offset = (page_num - 1) * 50
-        params = {"q": query, "offset": offset, "limit": 50}
-        try:
-            proxy_url = get_proxy_url("mercadolibre")
-            # Always verify TLS through a proxy: a third party carries the traffic.
-            async with CurlSession(
-                impersonate="chrome131", verify=bool(proxy_url), proxy=proxy_url
-            ) as session:
-                response = await session.get(self.api_url, params=params, timeout=30)
-            logger.info(f"HTTP Request: GET {self.api_url} \"{response.status_code}\"")
-            if response.status_code == 200:
-                return response.json()
-            logger.warning(f"[MercadoLibre] API fetch returned status {response.status_code}")
-            return None
-        except Exception as e:
-            logger.error(f"[MercadoLibre] API fetch failed. Error: {e}")
-            return None
-
-    async def _fetch_with_curl(  # pragma: no cover — live network I/O, see tests/test_mercadolibre_scraper.py
-        self, query: str, page_num: int
-    ) -> Optional[str]:
+    async def _fetch_with_curl(self, query: str, page_num: int) -> Optional[str]:
         url = self._get_url(query, page_num)
         if (cached := self.cache.get(url)) is not None:
             return cached
 
-        headers = get_realistic_headers(is_mobile=False)
-        try:
+        async def make_request() -> str:
             proxy_url = get_proxy_url("mercadolibre")
-            # Always verify TLS through a proxy: a third party carries the traffic.
-            async with CurlSession(
-                impersonate="chrome131", verify=bool(proxy_url), proxy=proxy_url
-            ) as session:
-                response = await session.get(url, headers=headers, timeout=30, allow_redirects=True)
+            try:
+                # Only the language is overridden: other custom headers would
+                # contradict the Chrome that curl_cffi is imitating.
+                # Always verify TLS through a proxy: a third party carries it.
+                async with CurlSession(
+                    impersonate="chrome", verify=bool(proxy_url), proxy=proxy_url
+                ) as session:
+                    response = await session.get(
+                        url, headers={"Accept-Language": "es-CO,es;q=0.9,en;q=0.8"}, timeout=30
+                    )
+            except Exception as exc:
+                self.failures.add("curl_cffi", describe_error(exc))
+                raise
             logger.info(f"HTTP Request: GET {url} \"{response.status_code}\"")
-            if response.status_code == 200:
-                html = response.text
-                self.cache.set(url, html)
-                return html
-            logger.warning(f"[MercadoLibre] curl_cffi HTML fetch returned status {response.status_code}")
-            return None
-        except Exception as e:
-            logger.error(f"[MercadoLibre] curl_cffi HTML fetch failed for {url}. Error: {e}")
-            return None
+            reason = detect_mercadolibre_block(response.text, response.status_code, str(response.url))
+            if reason:
+                self.failures.add("curl_cffi", reason)
+                raise RuntimeError(f"Blocked: {reason}")
+            return response.text
+
+        return await retry_with_backoff(make_request, max_retries=1)
 
     async def _fetch_with_playwright(  # pragma: no cover — real Playwright browser I/O
         self, query: str, page_num: int
@@ -177,13 +187,7 @@ class MercadoLibreScraper:
                 )
 
                 context = await browser.new_context(
-                    user_agent=get_random_user_agent(is_mobile=False),
-                    viewport={'width': 1366, 'height': 768},
-                    extra_http_headers={
-                        'Accept-Language': 'es-CO,es;q=0.9,en-US;q=0.8,en;q=0.7',
-                        'Accept-Encoding': 'gzip, deflate, br',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-                    }
+                    **browser_context_options(browser.version, "es-CO")
                 )
 
                 if proxy:
@@ -201,80 +205,33 @@ class MercadoLibreScraper:
                         window.chrome = { runtime: {} };
                     """)
 
-                await pw_page.goto(url, timeout=60000, wait_until="networkidle")
-                await asyncio.sleep(random.uniform(2, 4))
+                await pw_page.goto(url, timeout=60000, wait_until="domcontentloaded")
+                # One long wait instead of networkidle plus fixed sleeps: the
+                # page may reload itself before the results appear.
+                try:
+                    await pw_page.wait_for_selector(
+                        "li.ui-search-layout__item, .poly-card", timeout=45000
+                    )
+                except PlaywrightTimeoutError:
+                    html = await pw_page.content()
+                    save_debug_html(html, "mercadolibre_playwright_no_results")
+                    if self._shows_no_results(html):
+                        return html
+                    reason = detect_mercadolibre_block(html, 200, pw_page.url) or "no results appeared in 45s"
+                    self.failures.add("browser", reason)
+                    raise RuntimeError(reason) from None
 
-                # Check for JavaScript challenge page (spinner/challenge)
-                content = await pw_page.content()
-                if "verifyChallenge" in content or '<div class="spinner">' in content:
-                    logger.info("[MercadoLibre] Playwright: Challenge page detected, waiting for resolution...")
-                    # Wait longer for challenge to complete and page to reload
-                    await asyncio.sleep(5)
-                    try:
-                        await pw_page.wait_for_load_state("networkidle", timeout=30000)
-                    except PlaywrightTimeoutError:
-                        pass
+                await asyncio.sleep(random.uniform(1, 2))
+                return await pw_page.content()
 
-                # Wait for product containers to appear
-                selectors = [
-                    'li.ui-search-layout__item',
-                    '.poly-card',
-                    '.ui-search-results',
-                    '[data-testid="search-result"]'
-                ]
+        html = await retry_with_backoff(playwright_request, max_retries=1)
+        if html is None and not any(r.startswith("browser") for r in self.failures.reasons):
+            self.failures.add("browser", "could not load the page")
+        return html
 
-                result_found = False
-                for selector in selectors:
-                    try:
-                        await pw_page.wait_for_selector(selector, timeout=15000)
-                        result_found = True
-                        logger.info(f"[MercadoLibre] Playwright: Found results container with selector: {selector}")
-                        break
-                    except PlaywrightTimeoutError:
-                        continue
-
-                if not result_found:
-                    save_debug_html(await pw_page.content(), "mercadolibre_playwright_no_results")
-                    await browser.close()
-                    raise Exception("No search results container found after challenge")
-
-                html = await pw_page.content()
-                save_debug_html(html, "mercadolibre_playwright_successful_fetch") # DEBUG: Save fetched HTML
-                await browser.close()
-                # Cache the successful HTML
-                self.cache.set(url, html)
-                return html
-
-        try:
-            result = await retry_with_backoff(playwright_request, max_retries=2)
-            return result
-        except Exception as e:
-            logger.error(f"[MercadoLibre] Playwright fetch failed for query '{query}' page {page_num} after retries. Error: {e}")
-            return None
-
-    def _parse_api_data(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        results = data.get("results", [])
-        if not results:
-            return []
-
-        products = []
-        for item in results:
-            is_ad = (
-                item.get("position_type") == "advertising" or
-                bool(item.get("is_advertising"))
-            )
-            products.append({
-                "id": item.get("id"),
-                "source": "MercadoLibre",
-                "title": item.get("title"),
-                "url": item.get("permalink"),
-                "price": item.get("price"),
-                "currency": item.get("currency_id"),
-                "rating": None,
-                "review_count": None,
-                "is_ad": is_ad,
-            })
-        return products
+    @staticmethod
+    def _shows_no_results(html: str) -> bool:
+        return "No hay publicaciones que coincidan con tu búsqueda" in html
 
     def _parse_html(self, html: str) -> Tuple[List[Dict[str, Any]], bool]:
         tree = HTMLParser(html)
@@ -294,7 +251,6 @@ class MercadoLibreScraper:
                         json_data_str = json_data_str[start_idx_prefix + len(assignment_prefix):].strip()
                     else:
                         logger.error("[MercadoLibre] __NORDIC_RENDERING_CTX__ script content does not start with expected assignment.")
-                        return [], False
 
                 # Use raw_decode so trailing JS (e.g. ';_n.ctx.r.assets.manifest=new Map(...)') is ignored.
                 data, _ = json.JSONDecoder().raw_decode(json_data_str)
@@ -317,7 +273,6 @@ class MercadoLibreScraper:
                 if not products_data_raw:
                     logger.warning("[MercadoLibre] PARSE: Could not find product data within JSON structure.")
                     save_debug_html(html, "mercadolibre_no_json_products")
-                    return [], False
 
                 products = []
                 for item_data in products_data_raw:
@@ -330,18 +285,14 @@ class MercadoLibreScraper:
                         products.append(product)
 
                 logger.info(f"[MercadoLibre] PARSE: Successfully extracted {len(products)} products from JSON.")
-                return products, True
+                if products:
+                    return products, True
 
             except json.JSONDecodeError as e:
                 logger.error(f"[MercadoLibre] JSON Decode Error: {e}")
                 save_debug_html(html, "mercadolibre_json_decode_error")
-                return [], False
-            except KeyError as e:  # pragma: no cover — navigation above is guarded by `in` checks; defensive only
-                logger.error(f"[MercadoLibre] JSON Key Error: Missing key in structure - {e}")
-                save_debug_html(html, "mercadolibre_json_key_error")
-                return [], False
 
-        # Fallback to HTML parsing if no script tag or JSON data found (less likely to work)
+        # The embedded JSON is missing or changed shape: read the visible cards.
         if not self._is_valid_page(tree):
             save_debug_html(html, "mercadolibre_invalid_page")
             return [], False
@@ -394,7 +345,8 @@ class MercadoLibreScraper:
             return False
 
         # Check for "no results" message, specifically for Playwright to avoid false positives with challenge pages
-        if "No hay publicaciones que coincidan con tu bÃºsqueda" in html_text and "ui-search-rescue__title" in html_text:
+        if self._shows_no_results(html_text) and not any(m in html_text for m in _RESULT_MARKERS):
+            self.no_results = True
             logger.warning("[MercadoLibre] Page Analysis: 'No results' page detected (specific check).")
             return False
 
@@ -504,7 +456,8 @@ class MercadoLibreScraper:
             
             # As a last resort, if title is available, generate a hash or use a placeholder
             if not product_id and title:
-                product_id = f"ML_GEN_{hash(title)}"
+                # Not hash(): it changes on every restart.
+                product_id = f"ML_GEN_{hashlib.sha1(title.encode()).hexdigest()[:16]}"
 
 
         currency = "$"
@@ -580,10 +533,10 @@ class MercadoLibreScraper:
                         price = None
         
         # Check if the URL is relative and prepend base_url if necessary
-        if url and url.startswith('www.'):
-            url = f"https://{url}"
-        elif url and url.startswith('/'):
+        if url and url.startswith('/'):
             url = f"{self.base_url}{url}"
+        elif url and not url.startswith(('http://', 'https://')):
+            url = f"https://{url}"
 
         is_ad = "click1.mercadolibre" in (url or "")
 
@@ -603,7 +556,7 @@ class MercadoLibreScraper:
         return validated_product
 
     def _get_url(self, query: str, page_num: int) -> str:
-        q = query.replace(" ", "-")
+        q = quote("-".join(query.split()), safe="-")
         if page_num == 1:
             return f"https://listado.mercadolibre.com.co/{q}"
         else:

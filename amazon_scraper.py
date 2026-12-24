@@ -3,9 +3,10 @@ import logging
 import random
 import re
 from typing import List, Dict, Any, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import quote_plus, urljoin
 
 import httpx
+from curl_cffi.requests import AsyncSession as CurlSession
 from selectolax.parser import HTMLParser, Node
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 
@@ -18,7 +19,6 @@ except ImportError:
 
 from debug_utils import (
     FileCache,
-    get_random_user_agent,
     get_realistic_headers,
     retry_with_backoff,
     validate_product_data,
@@ -28,6 +28,7 @@ from debug_utils import (
     console,
 )
 from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
+from scrape_common import FailureLog, ScrapeFailed, browser_context_options, describe_error
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +41,20 @@ else:  # pragma: no cover — playwright-stealth is a pinned dependency; see pyp
     )
 
 
+_RESULT_MARKER = 'data-component-type="s-search-result"'
+_CHALLENGE_MARKERS = (
+    "bm-verify=",
+    "triggerinterstitialchallenge",
+    'id="checkpointform"',
+    'action="/checkpoint/validate"',
+)
+
+
 def detect_amazon_block(html: str, status: int, final_url: str) -> Optional[str]:
     """Pure, offline-testable check for Amazon's anti-bot responses.
 
-    Used by scripts/probe_amazon.py, which fetches HTML through its own
-    strategy implementations and has no scraper instance to call
-    ``_is_valid_page`` on. Kept separate from (rather than wired into)
-    ``_is_valid_page``/``_fetch_with_playwright``'s existing CAPTCHA checks
-    to avoid touching the funnel's current, working detection logic.
+    Shared by the scraper and scripts/probe_amazon.py, so /diag and real
+    searches agree on what counts as blocked.
 
     Args:
         html: Raw response body.
@@ -74,6 +81,8 @@ def detect_amazon_block(html: str, status: int, final_url: str) -> Optional[str]
         return "captcha_prompt_text"
     if "api-services-support@amazon.com" in lowered:
         return "captcha_support_email"
+    if _RESULT_MARKER not in lowered and any(m in lowered for m in _CHALLENGE_MARKERS):
+        return "js_challenge"
     return None
 
 
@@ -81,6 +90,8 @@ class AmazonScraper:
     def __init__(self) -> None:
         self.base_url = "https://www.amazon.com"
         self.cache = FileCache()
+        self.failures = FailureLog()
+        self.no_results = False
 
     async def search_products(self, query: str, max_pages: int) -> List[Dict[str, Any]]:
         logger.info(f"--- Starting Amazon Search for '{query}' ---")
@@ -99,6 +110,8 @@ class AmazonScraper:
                 all_products.extend(products)
                 if not products:
                     if page_num == 1:
+                        if self.failures.reasons and not self.no_results:
+                            raise ScrapeFailed(self.failures.summary())
                         logger.warning("[Amazon] Page 1: No products found after all strategies. Stopping search.")
                     else:
                         logger.info(f"[Amazon] Page {page_num}: No more products. Search complete.")
@@ -113,89 +126,111 @@ class AmazonScraper:
     ) -> Optional[List[Dict[str, Any]]]:
         logger.info(f"[Amazon] Page {page_num}: Executing Strategy Funnel...")
 
-        logger.info(f"[Amazon] Page {page_num}: -> [ATTEMPT] Strategy 3: Desktop HTTPX Request...")
-        desktop_html = await self._fetch_with_httpx(client, query, page_num, is_mobile=False)
-        if desktop_html:
-            products, is_valid = self._parse_html(desktop_html, is_mobile=False)
+        # Cheapest first. curl_cffi leads because its TLS and HTTP/2 handshake
+        # match the Chrome it claims to be; httpx's never can.
+        strategies = [
+            ("curl_cffi", False, lambda: self._fetch_with_curl(query, page_num)),
+            ("httpx desktop", False, lambda: self._fetch_with_httpx(client, query, page_num, is_mobile=False)),
+            ("httpx mobile", True, lambda: self._fetch_with_httpx(client, query, page_num, is_mobile=True)),
+            ("browser", False, lambda: self._fetch_with_playwright(query, page_num)),
+        ]
+        for name, is_mobile, fetch in strategies:
+            logger.info(f"[Amazon] Page {page_num}: -> [ATTEMPT] {name}")
+            html = await fetch()
+            if not html:
+                if html == "":
+                    self.failures.add(name, "empty response")
+                continue
+            products, is_valid = self._parse_html(html, is_mobile=is_mobile)
             if is_valid and products:
-                logger.info(f"[Amazon] Page {page_num}:    -> [SUCCESS] Strategy 3 SUCCEEDED. Found {len(products)} products.")
+                logger.info(f"[Amazon] Page {page_num}:    -> [SUCCESS] {name} found {len(products)} products.")
+                # Cache only pages that yielded products. Caching a block page
+                # would replay the failure for the cache's whole lifetime.
+                # Skip if it came from the cache: rewriting would renew its age.
+                url = self._get_url(query, page_num, is_mobile)
+                if self.cache.get(url) is None:
+                    self.cache.set(url, html)
                 return products
-            logger.warning(f"[Amazon] Page {page_num}:    -> [RESULT] Strategy 3 FAILED. Page was invalid or no products found.")
-
-        logger.warning(f"[Amazon] Page {page_num}: -> [ATTEMPT] Strategy 4: Mobile HTTPX Request...")
-        mobile_html = await self._fetch_with_httpx(client, query, page_num, is_mobile=True)
-        if mobile_html:
-            products, is_valid = self._parse_html(mobile_html, is_mobile=True)
-            if is_valid and products:
-                logger.info(f"[Amazon] Page {page_num}:    -> [SUCCESS] Strategy 4 SUCCEEDED. Found {len(products)} products.")
-                return products
-            logger.warning(f"[Amazon] Page {page_num}:    -> [RESULT] Strategy 4 FAILED. Page was invalid or no products found.")
-
-        logger.warning(f"[Amazon] Page {page_num}: -> [ATTEMPT] Strategy 5: Playwright Full Browser...")
-        playwright_html = await self._fetch_with_playwright(query, page_num)
-        if playwright_html:
-            products, is_valid = self._parse_html(playwright_html, is_mobile=False)
-            if is_valid and products:
-                logger.info(f"[Amazon] Page {page_num}:    -> [SUCCESS] Strategy 5 SUCCEEDED. Found {len(products)} products.")
-                return products
-            logger.warning(f"[Amazon] Page {page_num}:    -> [RESULT] Strategy 5 FAILED. Page was invalid or no products found.")
+            if self.no_results:
+                return []
+            self.failures.add(name, "page loaded but no products were recognised")
+            logger.warning(f"[Amazon] Page {page_num}:    -> [RESULT] {name} FAILED. No products recognised.")
 
         logger.error(f"[Amazon] Page {page_num}: All strategies FAILED.")
         return []
 
-    async def _fetch_with_httpx(  # pragma: no cover — live network I/O, see tests/test_amazon_scraper.py
+    async def _fetch_with_curl(self, query: str, page_num: int) -> Optional[str]:
+        url = self._get_url(query, page_num, is_mobile=False)
+        if (html := self.cache.get(url)) is not None:
+            return html
+
+        async def make_request() -> str:
+            # New session per attempt: a retry leaves from another proxy IP.
+            # No custom headers: curl_cffi sends the ones its Chrome would.
+            try:
+                async with CurlSession(impersonate="chrome", proxy=get_proxy_url("amazon")) as session:
+                    response = await session.get(url, timeout=30)
+            except Exception as exc:
+                self.failures.add("curl_cffi", describe_error(exc))
+                raise
+            logger.info(f"HTTP Request: GET {url} \"{response.status_code}\"")
+            reason = detect_amazon_block(response.text, response.status_code, str(response.url))
+            if reason is None and response.status_code != 200:
+                reason = f"http_{response.status_code}"
+            if reason:
+                self.failures.add("curl_cffi", reason)
+                raise RuntimeError(f"Blocked: {reason}")
+            return response.text
+
+        return await retry_with_backoff(make_request, max_retries=2)
+
+    async def _fetch_with_httpx(
         self, client: httpx.AsyncClient, query: str, page_num: int, is_mobile: bool
     ) -> Optional[str]:
         url = self._get_url(query, page_num, is_mobile)
         if (html := self.cache.get(url)) is not None:
             return html
 
+        strategy = "httpx mobile" if is_mobile else "httpx desktop"
         headers = get_realistic_headers(is_mobile)
+        # Let httpx advertise only what it can decode. The realistic list has
+        # br and zstd, whose decoders are not installed: such a response would
+        # come back as binary garbage.
+        headers.pop("Accept-Encoding", None)
 
-        async def make_request() -> str:
+        async def make_request() -> Optional[str]:
             proxy_url = get_proxy_url("amazon")
-            if proxy_url:
-                # A fresh connection and session per attempt, so a retry after
-                # a block goes out from a different residential IP.
-                async with httpx.AsyncClient(
-                    http2=True, timeout=30.0, follow_redirects=True, proxy=proxy_url
-                ) as proxied_client:
-                    response = await proxied_client.get(url, headers=headers)
-            else:
-                response = await client.get(url, headers=headers)
+            try:
+                if proxy_url:
+                    # A fresh connection and session per attempt, so a retry
+                    # after a block goes out from a different residential IP.
+                    async with httpx.AsyncClient(
+                        http2=True, timeout=30.0, follow_redirects=True, proxy=proxy_url
+                    ) as proxied_client:
+                        response = await proxied_client.get(url, headers=headers)
+                else:
+                    response = await client.get(url, headers=headers)
+            except Exception as exc:
+                self.failures.add(strategy, describe_error(exc))
+                raise
             logger.info(f"HTTP Request: GET {url} \"{response.status_code} {response.reason_phrase}\"")
 
-            if response.status_code == 200:
-                # Amazon serves CAPTCHAs with status 200. Caching one would
-                # also feed it to the Playwright fallback (same URL) for 4h.
-                block_reason = detect_amazon_block(response.text, 200, str(response.url))
-                if block_reason:
-                    logger.warning(f"[Amazon] Blocked ({block_reason}) for {url}")
-                    if proxy_url:
-                        raise RuntimeError(f"Blocked: {block_reason}")
-                    return None
-                self.cache.set(url, response.text)
+            reason = detect_amazon_block(response.text, response.status_code, str(response.url))
+            if reason is None and response.status_code != 200:
+                reason = f"http_{response.status_code}"
+            if reason is None:
                 return response.text
-            elif is_retryable_error(response.status_code):
-                raise httpx.HTTPStatusError(f"Retryable HTTP error: {response.status_code}", request=response.request, response=response)
-            else:
-                logger.warning(f"[Amazon] HTTPX fetch for {url} returned non-retryable status {response.status_code}")
-                return None
-
-        try:
-            result = await retry_with_backoff(make_request, max_retries=3)
-            return result
-        except Exception as e:
-            logger.error(f"[Amazon] HTTPX fetch failed for {url} after retries. Error: {e}")
+            self.failures.add(strategy, reason)
+            if proxy_url or is_retryable_error(response.status_code):
+                raise RuntimeError(f"Blocked: {reason}")
             return None
+
+        return await retry_with_backoff(make_request, max_retries=1)
 
     async def _fetch_with_playwright(  # pragma: no cover — real Playwright browser I/O
         self, query: str, page_num: int
     ) -> Optional[str]:
         url = self._get_url(query, page_num, is_mobile=False)
-        if (html := self.cache.get(url)) is not None:
-            return html
-
         logger.info(f"[Amazon] Playwright navigating to: {url}")
 
         async def playwright_request() -> str:
@@ -218,13 +253,7 @@ class AmazonScraper:
                 )
 
                 context = await browser.new_context(
-                    user_agent=get_random_user_agent(is_mobile=False),
-                    viewport={'width': 1366, 'height': 768},
-                    extra_http_headers={
-                        'Accept-Language': 'en-US,en;q=0.9',
-                        'Accept-Encoding': 'gzip, deflate, br',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-                    }
+                    **browser_context_options(browser.version, "en-US")
                 )
 
                 if proxy:
@@ -243,52 +272,26 @@ class AmazonScraper:
                     """)
 
                 await pw_page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                await asyncio.sleep(random.uniform(2, 4))
+                # One wait covering every known results container. It also gives
+                # a JavaScript interstitial time to finish and reload the page.
+                try:
+                    await pw_page.wait_for_selector(
+                        'div[data-component-type="s-search-result"], .s-main-slot', timeout=25000
+                    )
+                except PlaywrightTimeoutError:
+                    html = await pw_page.content()
+                    save_debug_html(html, "amazon_no_results")
+                    reason = detect_amazon_block(html, 200, pw_page.url) or "no results appeared in 25s"
+                    self.failures.add("browser", reason)
+                    raise RuntimeError(reason) from None
 
-                if await pw_page.locator('form[action="/errors/validateCaptcha"]').count() > 0:
-                    logger.warning("[Amazon] Playwright Page Analysis: CAPTCHA detected.")
-                    save_debug_html(await pw_page.content(), "amazon_playwright_captcha")
-                    await browser.close()
-                    raise Exception("CAPTCHA detected")
+                await asyncio.sleep(random.uniform(1, 2))
+                return await pw_page.content()
 
-                if "robot" in (await pw_page.content()).lower():
-                    logger.warning("[Amazon] Playwright Page Analysis: Robot detection page.")
-                    save_debug_html(await pw_page.content(), "amazon_robot_detected")
-                    await browser.close()
-                    raise Exception("Robot detection triggered")
-
-                selectors = [
-                    'div[data-component-type="s-search-results"]',
-                    '[data-testid="search-results"]',
-                    '.s-main-slot',
-                    '#search'
-                ]
-
-                result_found = False
-                for selector in selectors:
-                    try:
-                        await pw_page.wait_for_selector(selector, timeout=10000)
-                        result_found = True
-                        break
-                    except PlaywrightTimeoutError:
-                        continue
-
-                if not result_found:
-                    save_debug_html(await pw_page.content(), "amazon_no_results")
-                    await browser.close()
-                    raise Exception("No search results container found")
-
-                html = await pw_page.content()
-                await browser.close()
-                self.cache.set(url, html)
-                return html
-
-        try:
-            result = await retry_with_backoff(playwright_request, max_retries=2)
-            return result
-        except Exception as e:
-            logger.error(f"[Amazon] Playwright fetch failed for {url} after retries. Error: {e}")
-            return None
+        html = await retry_with_backoff(playwright_request, max_retries=1)
+        if html is None and not any(r.startswith("browser") for r in self.failures.reasons):
+            self.failures.add("browser", "could not load the page")
+        return html
 
     def _parse_html(self, html: str, is_mobile: bool) -> Tuple[List[Dict[str, Any]], bool]:
         tree = HTMLParser(html)
@@ -317,6 +320,7 @@ class AmazonScraper:
         no_results_node = tree.css_first("h1, .a-row")
         if no_results_node and "No results for" in no_results_node.text():
             logger.warning("[Amazon] Page Analysis: 'No results' page detected.")
+            self.no_results = True
             return False
 
         body_text = tree.body.text() if tree.body else ""
@@ -336,6 +340,12 @@ class AmazonScraper:
             node = item.css_first(selector)
             return node.text(strip=True) if node else default
 
+        # Some cards put the brand in one <h2> and the product name in another.
+        # The first match alone would be just the brand.
+        headings = [h.text(strip=True) for h in item.css("h2")]
+        if len(headings) > 1:
+            headings = [" ".join(h for h in headings if h)]
+
         title_selectors = [
             'h2 a span',
             'h2 span',
@@ -343,11 +353,11 @@ class AmazonScraper:
             '.a-link-normal span',
             '[data-cy="title-recipe-title"]'
         ]
-        title = None
+        title = headings[0] if len(item.css("h2")) > 1 else None
         for selector in title_selectors:
-            title = get_text(selector)
             if title:
                 break
+            title = get_text(selector)
 
         if not title:
             log_html_snippet(logger, "Amazon", "title", item.html)
@@ -461,7 +471,7 @@ class AmazonScraper:
         return validated_product
 
     def _get_url(self, query: str, page_num: int, is_mobile: bool) -> str:
-        q = query.replace(" ", "+")
+        q = quote_plus(query)
         if is_mobile:
             return f"https://www.amazon.com/gp/aw/s?k={q}&page={page_num}"
         return f"https://www.amazon.com/s?k={q}&page={page_num}"

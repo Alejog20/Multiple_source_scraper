@@ -1,12 +1,8 @@
-"""tests/live/test_amazon_access.py — Opt-in live network sanity check.
+"""tests/live/test_amazon_access.py — Opt-in check against the real stores.
 
-Skipped by default and always in CI (the test workflow runs
-`pytest -m "not live"`). Set RUN_LIVE=1 to actually hit amazon.com and
-confirm the resilience funnel still returns products from this host.
-
-This is a minimal "is anything working at all" check, not a measurement
-tool — for a real per-strategy breakdown with success rates, use
-scripts/probe_amazon.py.
+Skipped by default and always in CI. It only means something from the server
+that runs the bot, through its proxy: elsewhere the stores see another IP.
+The bot runs the same check daily (see STORE_CHECK_TIME).
 """
 
 import os
@@ -25,10 +21,9 @@ pytestmark = [
 ]
 
 
-async def test_at_least_one_strategy_returns_products():
-    from amazon_scraper import AmazonScraper
+@pytest.mark.parametrize("platform", ["amazon", "mercadolibre"])
+async def test_store_returns_priced_products(platform):
+    from core_engine import check_store
 
-    scraper = AmazonScraper()
-    products = await scraper.search_products(query="kindle paperwhite", max_pages=1)
-
-    assert len(products) > 0
+    healthy, detail = await check_store(platform)
+    assert healthy, detail

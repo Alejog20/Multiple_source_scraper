@@ -10,7 +10,7 @@ Individuals or teams who need price monitoring.
 
 A multi-platform price-tracking system built in Python. It exposes two interfaces — a rich CLI (`main.py`) for one-shot searches and history exports, and a Telegram bot (`bot.py`) for persistent, scheduled background jobs with in-chat XLSX exports — both powered by the same `core_engine.py` business logic layer.
 
-The scrapers employ a 5-layer resilience funnel per page, validate all extracted data, filter results by query relevance, and natively detect and optionally filter sponsored/advertised listings.
+The scrapers employ a resilience funnel per page, validate all extracted data, filter results by query relevance, and natively detect and optionally filter sponsored/advertised listings.
 
 ---
 
@@ -236,24 +236,21 @@ For every page it needs to scrape, each scraper follows this sequence and stops 
              | For each platform, for each page...
              v
 +--------------------------------------------------+
-|           Execute 5-Layer Strategy Funnel          |
+|           Execute Strategy Funnel                  |
 |--------------------------------------------------|
 | 1. Cache Check -> [Hit?] --(Yes)--> Success      |
 |      | (Miss)                                    |
 |      v                                           |
-| 2. API Request (ML only) -> [OK?] --> Success    |
-|      | (Fail/Skip)                               |
-|      v                                           |
-| 3. Desktop HTTPX -> [Valid?] --> Success         |
+| 2. curl_cffi (Chrome) -> [Valid?] --> Success    |
 |      | (Fail/Blocked)                            |
 |      v                                           |
-| 4. Mobile HTTPX -> [Valid?] --> Success          |
+| 3. HTTPX desktop, mobile (Amazon only)           |
 |      | (Fail/Blocked)                            |
 |      v                                           |
-| 5. Stealth Playwright -> [Valid?] --> Success    |
+| 4. Stealth Playwright -> [Valid?] --> Success    |
 |      | (Fail)                                    |
 |      v                                           |
-| [Page empty / failed] --> stop if 0 results      |
+| [All failed] --> error reported to the user      |
 +--------------------------------------------------+
              |
              v
@@ -288,8 +285,8 @@ For every page it needs to scrape, each scraper follows this sequence and stops 
 |---|---|
 | `main.py` | CLI entry point. Opens with a mode menu (1 = search, 2 = export history). Mode 1: collects user input, calls `execute_scrape`, displays results, optional Excel export. Mode 2: lists all DB jobs, writes a two-sheet XLSX to disk. |
 | `core_engine.py` | Business logic layer — the single scrape entry point for all callers. Orchestrates platform execution sequentially, handles `pages=0` auto mode, deduplicates, validates, filters by query relevance, filters ads. Module-level `_browser_semaphore` prevents concurrent Playwright instances. |
-| `amazon_scraper.py` | `AmazonScraper` class. 5-layer funnel (cache → desktop HTTPX → mobile HTTPX → Playwright). Tags each product with `is_ad` via sponsored label CSS selectors. |
-| `mercadolibre_scraper.py` | `MercadoLibreScraper` class. 5-layer funnel (cache → API → curl_cffi HTML → Playwright). Tags `is_ad` via API fields, URL pattern, and `is-advertising` CSS class. |
+| `amazon_scraper.py` | `AmazonScraper` class. Funnel: cache → curl_cffi → desktop HTTPX → mobile HTTPX → Playwright. Tags each product with `is_ad` via sponsored label CSS selectors. |
+| `mercadolibre_scraper.py` | `MercadoLibreScraper` class. Funnel: cache → curl_cffi HTML → Playwright. Tags `is_ad` via URL pattern and `is-advertising` CSS class. |
 | `bot.py` | Telegram bot. ConversationHandler for `/track` (8 states). Scheduled JobQueue with per-job settings. MarkdownV2 price reports. `/export` command sends job history as an in-memory XLSX document to chat. |
 | `database.py` | SQLAlchemy 2.x async persistence. `TrackedJob` (includes `pages_per_run`, `include_ads`) and `ScrapeHistory` models. Auto-migration via `_apply_migrations`. |
 | `debug_utils.py` | Shared utilities: browser fingerprinting, retry logic, user-agent pools, file cache, data validation, logging infrastructure. **Do not modify.** |

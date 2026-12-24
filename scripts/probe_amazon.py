@@ -37,17 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import httpx
 from curl_cffi.requests import AsyncSession as CurlSession
 from playwright.async_api import async_playwright
+from playwright_stealth import Stealth
 from rich.console import Console
 from rich.table import Table
 
 from amazon_scraper import AmazonScraper, detect_amazon_block
-from debug_utils import get_random_user_agent, get_realistic_headers
+from debug_utils import get_realistic_headers
 from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
-
-try:
-    from playwright_stealth import stealth_async
-except ImportError:  # pragma: no cover — playwright-stealth is a pinned dependency
-    stealth_async = None
+from scrape_common import browser_context_options
 
 console = Console()
 
@@ -89,6 +86,7 @@ def _amazon_url(query: str, page: int, is_mobile: bool = False) -> str:
 async def _fetch_httpx(query: str, page: int, is_mobile: bool):
     url = _amazon_url(query, page, is_mobile)
     headers = get_realistic_headers(is_mobile)
+    headers.pop("Accept-Encoding", None)  # httpx advertises what it can decode
     async with httpx.AsyncClient(
         http2=True, timeout=30.0, follow_redirects=True, proxy=get_proxy_url("amazon")
     ) as client:
@@ -114,14 +112,13 @@ async def _fetch_playwright(query: str, page: int, use_stealth: bool):
         )
         try:
             context = await browser.new_context(
-                user_agent=get_random_user_agent(is_mobile=False),
-                viewport={"width": 1366, "height": 768},
+                **browser_context_options(browser.version, "en-US")
             )
             if proxy:
                 await block_heavy_resources(context)
             pw_page = await context.new_page()
-            if use_stealth and stealth_async is not None:
-                await stealth_async(pw_page)
+            if use_stealth:
+                await Stealth().apply_stealth_async(pw_page)
             await pw_page.goto(url, timeout=45000, wait_until="domcontentloaded")
             await asyncio.sleep(random.uniform(2, 4))
             html = await pw_page.content()
