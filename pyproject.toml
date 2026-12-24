@@ -51,6 +51,7 @@ source = [
     "database",
     "amazon_scraper",
     "mercadolibre_scraper",
+    "proxy_config",
 ]
 
 [tool.coverage.report]

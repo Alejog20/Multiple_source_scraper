@@ -27,6 +27,7 @@ from debug_utils import (
     save_debug_html,
     console,
 )
+from proxy_config import block_heavy_resources, get_proxy_url, to_playwright_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -152,10 +153,27 @@ class AmazonScraper:
         headers = get_realistic_headers(is_mobile)
 
         async def make_request() -> str:
-            response = await client.get(url, headers=headers)
+            proxy_url = get_proxy_url("amazon")
+            if proxy_url:
+                # A fresh connection and session per attempt, so a retry after
+                # a block goes out from a different residential IP.
+                async with httpx.AsyncClient(
+                    http2=True, timeout=30.0, follow_redirects=True, proxy=proxy_url
+                ) as proxied_client:
+                    response = await proxied_client.get(url, headers=headers)
+            else:
+                response = await client.get(url, headers=headers)
             logger.info(f"HTTP Request: GET {url} \"{response.status_code} {response.reason_phrase}\"")
 
             if response.status_code == 200:
+                # Amazon serves CAPTCHAs with status 200. Caching one would
+                # also feed it to the Playwright fallback (same URL) for 4h.
+                block_reason = detect_amazon_block(response.text, 200, str(response.url))
+                if block_reason:
+                    logger.warning(f"[Amazon] Blocked ({block_reason}) for {url}")
+                    if proxy_url:
+                        raise RuntimeError(f"Blocked: {block_reason}")
+                    return None
                 self.cache.set(url, response.text)
                 return response.text
             elif is_retryable_error(response.status_code):
@@ -181,9 +199,12 @@ class AmazonScraper:
         logger.info(f"[Amazon] Playwright navigating to: {url}")
 
         async def playwright_request() -> str:
+            # New exit IP per attempt, same IP for everything the page loads.
+            proxy = to_playwright_proxy(get_proxy_url("amazon"))
             async with async_playwright() as p:
                 browser = await p.chromium.launch(
                     headless=True,
+                    proxy=proxy,
                     args=[
                         '--no-sandbox',
                         '--disable-setuid-sandbox',
@@ -205,6 +226,9 @@ class AmazonScraper:
                         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
                     }
                 )
+
+                if proxy:
+                    await block_heavy_resources(context)
 
                 pw_page = await context.new_page()
 

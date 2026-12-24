@@ -76,6 +76,7 @@ from telegram.ext import (
 )
 
 from core_engine import execute_scrape
+from proxy_config import describe_proxies, get_proxy_url
 from database import ScrapedProduct, ScrapeHistory, TrackedJob, init_db, session_scope
 
 # ---------------------------------------------------------------------------
@@ -138,6 +139,9 @@ def _setup_logging() -> None:
 
 _setup_logging()
 _logger = logging.getLogger(__name__)
+
+# Refuses to start on a malformed proxy setting instead of scraping directly.
+_logger.info("Scraper proxies: %s", describe_proxies())
 
 TELEGRAM_BOT_TOKEN: str = os.environ["TELEGRAM_BOT_TOKEN"]
 PAGES_PER_SCRAPE: int = int(os.getenv("PAGES_PER_SCRAPE", "2"))
@@ -1166,7 +1170,8 @@ async def _run_diag_and_report(context: ContextTypes.DEFAULT_TYPE, chat_id: int)
     try:
         public_ip = await get_public_ip()
         parser_helper = AmazonScraper()
-        lines = [f"Outbound IP: {public_ip}"]
+        route = "proxy" if get_proxy_url("amazon") else "direct"
+        lines = [f"Outbound IP: {public_ip} ({route})"]
 
         async with _browser_semaphore:
             for strategy in ALL_STRATEGIES:
