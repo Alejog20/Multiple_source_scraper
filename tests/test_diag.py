@@ -73,6 +73,7 @@ class TestRunDiagAndReport(unittest.IsolatedAsyncioTestCase):
         with (
             patch("scripts.probe_amazon.get_public_ip", AsyncMock(return_value="1.2.3.4")),
             patch("scripts.probe_amazon.run_attempt", fake_run_attempt),
+            patch.object(bot_module, "check_store", AsyncMock(return_value=(True, "ok"))),
         ):
             await bot_module._run_diag_and_report(context, 777)
 

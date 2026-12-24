@@ -277,6 +277,12 @@ class TestDeduplicate:
 
 
 class TestExecuteStrategyFunnel:
+    @pytest.fixture(autouse=True)
+    def _curl_fails(self, scraper):
+        """These tests cover the fallbacks that run after curl_cffi fails."""
+        with patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock, return_value=None):
+            yield
+
     async def test_desktop_success_short_circuits_funnel(self, scraper):
         with (
             patch.object(scraper, "_fetch_with_httpx", new_callable=AsyncMock) as mock_httpx,

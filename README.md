@@ -288,8 +288,8 @@ For every page it needs to scrape, each scraper follows this sequence and stops 
 |---|---|
 | `main.py` | CLI entry point. Opens with a mode menu (1 = search, 2 = export history). Mode 1: collects user input, calls `execute_scrape`, displays results, optional Excel export. Mode 2: lists all DB jobs, writes a two-sheet XLSX to disk. |
 | `core_engine.py` | Business logic layer — the single scrape entry point for all callers. Orchestrates platform execution sequentially, handles `pages=0` auto mode, deduplicates, validates, filters by query relevance, filters ads. Module-level `_browser_semaphore` prevents concurrent Playwright instances. |
-| `amazon_scraper.py` | `AmazonScraper` class. 5-layer funnel (cache → desktop HTTPX → mobile HTTPX → Playwright). Tags each product with `is_ad` via sponsored label CSS selectors. |
-| `mercadolibre_scraper.py` | `MercadoLibreScraper` class. 5-layer funnel (cache → API → curl_cffi HTML → Playwright). Tags `is_ad` via API fields, URL pattern, and `is-advertising` CSS class. |
+| `amazon_scraper.py` | `AmazonScraper` class. Funnel: cache → curl_cffi → desktop HTTPX → mobile HTTPX → Playwright. Tags each product with `is_ad` via sponsored label CSS selectors. |
+| `mercadolibre_scraper.py` | `MercadoLibreScraper` class. Funnel: cache → curl_cffi HTML → Playwright. Tags `is_ad` via URL pattern and `is-advertising` CSS class. |
 | `bot.py` | Telegram bot. ConversationHandler for `/track` (8 states). Scheduled JobQueue with per-job settings. MarkdownV2 price reports. `/export` command sends job history as an in-memory XLSX document to chat. |
 | `database.py` | SQLAlchemy 2.x async persistence. `TrackedJob` (includes `pages_per_run`, `include_ads`) and `ScrapeHistory` models. Auto-migration via `_apply_migrations`. |
 | `debug_utils.py` | Shared utilities: browser fingerprinting, retry logic, user-agent pools, file cache, data validation, logging infrastructure. **Do not modify.** |

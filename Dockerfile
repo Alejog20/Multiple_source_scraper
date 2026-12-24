@@ -19,7 +19,10 @@ RUN uv sync --locked --no-dev
 # librerías de sistema que Chromium necesita (funciona igual en amd64/arm64,
 # a diferencia de listar paquetes apt a mano).
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN uv run playwright install --with-deps chromium
+# libatomic1: lo necesita el Node que trae Playwright y la imagen slim no lo incluye.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && uv run playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 # Copiar el resto del código
 COPY . .

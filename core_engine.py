@@ -233,7 +233,13 @@ async def execute_scrape(
     # no browser or network I/O, so there's no reason to hold the lock.
     deduplicated = _deduplicate_products(all_products)
     validated = [p for p in (validate_product_data(p) for p in deduplicated) if p]
+    before_filter = len(validated)
     validated = _filter_by_query_relevance(validated, query)
+    if before_filter and not validated:
+        errors.append(
+            f"{before_filter} products were found, but no title contains every "
+            f"word of '{query}'. Try a shorter search."
+        )
 
     if not include_ads:
         before_count = len(validated)
@@ -261,6 +267,32 @@ async def execute_scrape(
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+
+_CHECK_QUERIES: dict[str, str] = {
+    "amazon": "headphones",
+    "mercadolibre": "audifonos",
+}
+"""Single-word queries: always plenty of results, and no relevance filter."""
+
+MIN_PRICED_PRODUCTS: int = 5
+
+
+async def check_store(platform: str) -> tuple[bool, str]:
+    """Run one real search and judge whether the store is still readable.
+
+    Goes through execute_scrape(), so it exercises exactly what a tracked job
+    uses. Counting priced products catches layout changes as well as blocks.
+
+    Returns:
+        ``(healthy, detail)``, where detail is a short text for the operator.
+    """
+    result = await execute_scrape(query=_CHECK_QUERIES[platform], platforms=[platform], pages=1)
+    priced = sum(1 for p in result["products"] if p.get("price"))
+    if result["errors"]:
+        return False, "; ".join(result["errors"])
+    detail = f"{result['total_found']} products, {priced} with a price"
+    return priced >= MIN_PRICED_PRODUCTS, detail
 
 
 async def _scrape_platform(

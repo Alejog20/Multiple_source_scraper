@@ -3,9 +3,8 @@ parsing logic and resilience-funnel orchestration.
 
 Mirrors tests/test_amazon_scraper.py's approach: parsing/validation and the
 funnel's fallback decision-making are pure, offline-testable business logic
-covered here against inline HTML/JSON fixtures. _fetch_with_api,
-_fetch_with_curl and _fetch_with_playwright open real network/browser
-connections and are marked `# pragma: no cover` in mercadolibre_scraper.py
+covered here against inline HTML/JSON fixtures. _fetch_with_playwright opens a real browser
+and is marked `# pragma: no cover` in mercadolibre_scraper.py
 per CLAUDE.md's coverage-scope decision.
 
 Run with:
@@ -36,48 +35,6 @@ def _filler_div() -> str:
 
 def _wrap(*items: str) -> str:
     return f"<html><body>{_filler_div()}{''.join(items)}</body></html>"
-
-
-# ---------------------------------------------------------------------------
-# _parse_api_data
-# ---------------------------------------------------------------------------
-
-
-class TestParseApiData:
-    def test_empty_results_returns_empty_list(self, scraper):
-        assert scraper._parse_api_data({"results": []}) == []
-        assert scraper._parse_api_data({}) == []
-
-    def test_maps_fields_and_default_is_ad_false(self, scraper):
-        data = {
-            "results": [
-                {
-                    "id": "MCO1",
-                    "title": "Widget",
-                    "permalink": "https://mercadolibre.com.co/w",
-                    "price": 1000,
-                    "currency_id": "COP",
-                }
-            ]
-        }
-        products = scraper._parse_api_data(data)
-        assert len(products) == 1
-        p = products[0]
-        assert p["id"] == "MCO1"
-        assert p["source"] == "MercadoLibre"
-        assert p["price"] == 1000
-        assert p["currency"] == "COP"
-        assert p["is_ad"] is False
-
-    def test_position_type_advertising_tags_is_ad(self, scraper):
-        data = {"results": [{"id": "MCO2", "position_type": "advertising"}]}
-        products = scraper._parse_api_data(data)
-        assert products[0]["is_ad"] is True
-
-    def test_is_advertising_flag_tags_is_ad(self, scraper):
-        data = {"results": [{"id": "MCO3", "is_advertising": True}]}
-        products = scraper._parse_api_data(data)
-        assert products[0]["is_ad"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +238,7 @@ class TestIsValidPageHtmlFallback:
             "<html><body>"
             + "Padding text to satisfy the page validity length check. " * 3
             + '<div class="ui-search-rescue__title">'
-            "No hay publicaciones que coincidan con tu bÃºsqueda"
+            "No hay publicaciones que coincidan con tu búsqueda"
             "</div></body></html>"
         )
         _, is_valid = scraper._parse_html(html)
@@ -567,37 +524,21 @@ class TestGetUrlHeadersDeduplicate:
 
 
 class TestExecuteStrategyFunnel:
-    async def test_api_success_short_circuits_funnel(self, scraper):
+    async def test_curl_success_short_circuits_funnel(self, scraper):
         with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
             patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
             patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
         ):
-            mock_api.return_value = {"results": [{"id": "MCO1", "title": "T", "permalink": "https://x", "price": 1, "currency_id": "COP"}]}
-            result = await scraper._execute_strategy_funnel(query="q", page_num=1)
-        assert len(result) == 1
-        mock_curl.assert_not_called()
-        mock_pw.assert_not_called()
-
-    async def test_api_empty_falls_back_to_curl_html(self, scraper):
-        with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
-            patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
-            patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
-        ):
-            mock_api.return_value = {"results": []}
             mock_curl.return_value = _wrap(PRIMARY_ITEM)
             result = await scraper._execute_strategy_funnel(query="q", page_num=1)
         assert len(result) == 1
         mock_pw.assert_not_called()
 
-    async def test_api_and_curl_fail_falls_back_to_playwright(self, scraper):
+    async def test_curl_fails_falls_back_to_playwright(self, scraper):
         with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
             patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
             patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
         ):
-            mock_api.return_value = None
             mock_curl.return_value = None
             mock_pw.return_value = _wrap(PRIMARY_ITEM)
             result = await scraper._execute_strategy_funnel(query="q", page_num=1)
@@ -605,11 +546,9 @@ class TestExecuteStrategyFunnel:
 
     async def test_all_strategies_fail_returns_empty_list(self, scraper):
         with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
             patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
             patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
         ):
-            mock_api.return_value = None
             mock_curl.return_value = None
             mock_pw.return_value = None
             result = await scraper._execute_strategy_funnel(query="q", page_num=1)
@@ -617,11 +556,9 @@ class TestExecuteStrategyFunnel:
 
     async def test_curl_returns_invalid_html_falls_back_to_playwright(self, scraper):
         with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
             patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
             patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
         ):
-            mock_api.return_value = None
             mock_curl.return_value = "<html><body>hi</body></html>"
             mock_pw.return_value = _wrap(PRIMARY_ITEM)
             result = await scraper._execute_strategy_funnel(query="q", page_num=1)
@@ -629,11 +566,9 @@ class TestExecuteStrategyFunnel:
 
     async def test_playwright_returns_invalid_html_returns_empty(self, scraper):
         with (
-            patch.object(scraper, "_fetch_with_api", new_callable=AsyncMock) as mock_api,
             patch.object(scraper, "_fetch_with_curl", new_callable=AsyncMock) as mock_curl,
             patch.object(scraper, "_fetch_with_playwright", new_callable=AsyncMock) as mock_pw,
         ):
-            mock_api.return_value = None
             mock_curl.return_value = None
             mock_pw.return_value = "<html><body>hi</body></html>"
             result = await scraper._execute_strategy_funnel(query="q", page_num=1)
